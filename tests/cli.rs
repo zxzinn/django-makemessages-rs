@@ -6,13 +6,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn binary() -> PathBuf {
-    // tests run from the crate root; the harness lives next to the binary.
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("django-makemessages-rs")
+    // Set by cargo for integration tests. Guessing it from the test exe's
+    // directory breaks with newer cargo, which builds tests under build/.
+    PathBuf::from(env!("CARGO_BIN_EXE_django-makemessages-rs"))
 }
 
 struct Project {
