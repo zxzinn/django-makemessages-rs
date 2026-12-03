@@ -49,12 +49,14 @@ static TEMPLATE_BLOCKTRANS_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static TEMPLATE_BLOCKTRANS_PLURAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)\{%\s*(?:blocktrans|blocktranslate)\s+(count\s[^%]*)%\}(.*?)\{%\s*plural\s*%\}(.*?)\{%\s*(?:endblocktrans|endblocktranslate)\s*%\}"#,
-    )
-    .unwrap()
-});
+/// `{% plural %}`, splitting a blocktrans body into singular and plural.
+static TEMPLATE_PLURAL_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\{%\s*plural\s*%\}"#).unwrap());
+
+/// Quoted strings in a blocktrans tag's arguments (`context "..."`,
+/// `with x="..."`), blanked out before looking for bare options.
+static TEMPLATE_QUOTED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#).unwrap());
 
 /// Pulls `context "..."` out of a blocktrans tag's argument list.
 static TEMPLATE_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -592,6 +594,18 @@ fn extract_template_constants(content: &str) -> Vec<(usize, String)> {
     found
 }
 
+/// Whether a blocktrans tag's arguments include the `trimmed` option.
+///
+/// Django parses the options in a loop, so `trimmed` can come before or after
+/// `count`/`with`/`context`. Only a bare token counts: neither the tag body nor
+/// a quoted value (`context "trimmed"`) turns trimming on.
+fn has_trimmed_option(args: &str) -> bool {
+    TEMPLATE_QUOTED_RE
+        .replace_all(args, " ")
+        .split_whitespace()
+        .any(|token| token == "trimmed")
+}
+
 fn block_context(args: &str) -> Option<String> {
     let caps = TEMPLATE_CONTEXT_RE.captures(args)?;
     caps.get(1)
@@ -647,11 +661,13 @@ pub fn extract_from_template_with(
         }
     }
 
-    for caps in TEMPLATE_BLOCKTRANS_PLURAL_RE.captures_iter(content) {
+    for caps in TEMPLATE_BLOCKTRANS_RE.captures_iter(content) {
         let byte_offset = caps.get(0).unwrap().start();
         let line_num = line_num_at(content, byte_offset);
-        let full = caps.get(0).unwrap().as_str();
-        let is_trimmed = full.contains("trimmed");
+        let args = caps.get(1).map_or("", |m| m.as_str());
+        let body = caps.get(2).map_or("", |m| m.as_str());
+        let is_trimmed = has_trimmed_option(args);
+        let msgctxt = block_context(args);
 
         // Django only trims when `trimmed` is given; otherwise the body's
         // surrounding whitespace is part of the msgid.
@@ -664,59 +680,26 @@ pub fn extract_from_template_with(
             }
         };
 
-        let msgctxt = caps.get(1).and_then(|m| block_context(m.as_str()));
-        let singular = caps.get(2).map(|m| process(m.as_str()));
-        let plural = caps.get(3).map(|m| process(m.as_str()));
+        // A `{% plural %}` in the body makes it a plural block. Django needs
+        // `count` for that, but the option can come after any other one
+        // (`trimmed count ...`, `with x=y count ...`), so the body decides,
+        // not where `count` sits in the tag.
+        let (msgid, msgid_plural) = match TEMPLATE_PLURAL_TAG_RE.find(body) {
+            Some(m) => (process(&body[..m.start()]), Some(process(&body[m.end()..]))),
+            None => (process(body), None),
+        };
 
-        if let (Some(s), Some(p)) = (singular, plural) {
-            if !s.is_empty() {
-                entries.push((
-                    byte_offset,
-                    TranslationEntry {
-                        msgid: s,
-                        msgid_plural: Some(p),
-                        msgctxt,
-                        references: vec![format!("{file_ref}:{line_num}")],
-                        comments: comment_map.get(&line_num).cloned().unwrap_or_default(),
-                    },
-                ));
-            }
-        }
-    }
-
-    let plural_tag_re = Regex::new(r#"\{%\s*plural\s*%\}"#).unwrap();
-
-    for caps in TEMPLATE_BLOCKTRANS_RE.captures_iter(content) {
-        let full_match = caps.get(0).unwrap().as_str();
-        if plural_tag_re.is_match(full_match) {
-            continue;
-        }
-
-        let byte_offset = caps.get(0).unwrap().start();
-        let line_num = line_num_at(content, byte_offset);
-        let is_trimmed = full_match.contains("trimmed");
-
-        let msgctxt = caps.get(1).and_then(|m| block_context(m.as_str()));
-
-        if let Some(m) = caps.get(2) {
-            let text = escape_text_and_templatize(m.as_str());
-            let text = if is_trimmed {
-                collapse_whitespace(&text)
-            } else {
-                text
-            };
-            if !text.is_empty() {
-                entries.push((
-                    byte_offset,
-                    TranslationEntry {
-                        msgid: text,
-                        msgid_plural: None,
-                        msgctxt,
-                        references: vec![format!("{file_ref}:{line_num}")],
-                        comments: comment_map.get(&line_num).cloned().unwrap_or_default(),
-                    },
-                ));
-            }
+        if !msgid.is_empty() {
+            entries.push((
+                byte_offset,
+                TranslationEntry {
+                    msgid,
+                    msgid_plural,
+                    msgctxt,
+                    references: vec![format!("{file_ref}:{line_num}")],
+                    comments: comment_map.get(&line_num).cloned().unwrap_or_default(),
+                },
+            ));
         }
     }
 
@@ -1098,6 +1081,56 @@ skip this
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].msgctxt.as_deref(), Some("cart"));
         assert_eq!(entries[0].msgid_plural.as_deref(), Some("%(n)s things"));
+    }
+
+    #[test]
+    fn test_blocktrans_plural_options_before_count() {
+        // Django parses blocktrans options in any order; `count` needn't be first.
+        for html in [
+            r#"{% blocktrans trimmed count n=x %} {{ n }} item {% plural %} {{ n }} items {% endblocktrans %}"#,
+            r#"{% blocktrans with a=y|f count n=x %}{{ n }} item{% plural %}{{ n }} items{% endblocktrans %}"#,
+            r#"{% blocktranslate context "cart" count n=x trimmed %}{{ n }} item{% plural %}{{ n }} items{% endblocktranslate %}"#,
+            r#"{% blocktrans count n=x with a=y trimmed %}{{ n }} item{% plural %}{{ n }} items{% endblocktrans %}"#,
+        ] {
+            let entries = extract_from_template(html, &PathBuf::from("test.html"));
+            assert_eq!(entries.len(), 1, "{html}");
+            assert_eq!(entries[0].msgid, "%(n)s item", "{html}");
+            assert_eq!(
+                entries[0].msgid_plural.as_deref(),
+                Some("%(n)s items"),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_blocktrans_plural_trimmed_multiline() {
+        let html = "{% blocktrans trimmed count count=x|length %}\n    Liquidador\n{% plural %}\n    Liquidadores\n{% endblocktrans %}";
+        let entries = extract_from_template(html, &PathBuf::from("test.html"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].msgid, "Liquidador");
+        assert_eq!(entries[0].msgid_plural.as_deref(), Some("Liquidadores"));
+    }
+
+    #[test]
+    fn test_blocktrans_trimmed_only_from_options() {
+        // The word in the body or in a quoted value is not the option.
+        let html = r#"{% blocktrans %}  trimmed  text {% endblocktrans %}{% blocktrans context "trimmed" %} b  c {% endblocktrans %}"#;
+        let entries = extract_from_template(html, &PathBuf::from("test.html"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].msgid, "  trimmed  text ");
+        assert_eq!(entries[1].msgid, " b  c ");
+        assert_eq!(entries[1].msgctxt.as_deref(), Some("trimmed"));
+    }
+
+    #[test]
+    fn test_blocktrans_plural_and_singular_in_document_order() {
+        let html = r#"{% blocktrans %}one{% endblocktrans %}{% blocktrans trimmed count n=x %}{{ n }} two{% plural %}{{ n }} twos{% endblocktrans %}{% blocktrans %}three{% endblocktrans %}"#;
+        let entries = extract_from_template(html, &PathBuf::from("test.html"));
+        let msgids: Vec<&str> = entries.iter().map(|e| e.msgid.as_str()).collect();
+        assert_eq!(msgids, ["one", "%(n)s two", "three"]);
+        assert!(entries[0].msgid_plural.is_none());
+        assert!(entries[2].msgid_plural.is_none());
     }
 
     #[test]
