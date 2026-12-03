@@ -1,0 +1,24 @@
+{% load i18n %}
+{% blocktrans trimmed count n=list|length %}
+    {{ n }} trimmed item
+{% plural %}
+    {{ n }} trimmed items
+{% endblocktrans %}
+{% blocktrans with name=user.name count counter=list|length %}{{ name }} has {{ counter }} file{% plural %}{{ name }} has {{ counter }} files{% endblocktrans %}
+{% blocktranslate context "cart" count n=items|length trimmed %}
+    {{ n }} thing
+{% plural %}
+    {{ n }} things
+{% endblocktranslate %}
+{% blocktrans count count=items|length with total=items|length name=shop.name trimmed %}
+    <strong>{{ total }}</strong> product in <em>{{ name }}</em>
+{% plural %}
+    <strong>{{ total }}</strong> products in <em>{{ name }}</em>
+{% endblocktrans %}
+{% blocktrans %}  not   trimmed: the word trimmed in the body  {% endblocktrans %}
+{% blocktrans context "trimmed" %}  context   says trimmed  {% endblocktrans %}
+{% blocktrans asvar title trimmed count n=list|length %}
+    {{ n }} title
+{% plural %}
+    {{ n }} titles
+{% endblocktrans %}
