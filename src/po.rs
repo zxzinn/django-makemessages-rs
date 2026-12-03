@@ -382,6 +382,20 @@ pub struct PoFileOptions {
     pub width: Option<usize>,
 }
 
+/// Gives a merged entry the plural shape of the extracted string. Entries are
+/// keyed by context + msgid only, so a string that turned plural (or singular)
+/// in the source still finds its old entry: take the new `msgid_plural` and
+/// add or drop plural slots, keeping the existing translation in `msgstr[0]`.
+fn match_plural_shape(entry: &mut PoEntry, msgid_plural: Option<&String>) {
+    entry.msgid_plural = msgid_plural.cloned();
+    let slots = entry.msgstr.len();
+    if entry.msgid_plural.is_some() && slots < 2 {
+        entry.msgstr.resize(2, String::new());
+    } else if entry.msgid_plural.is_none() && slots > 1 {
+        entry.msgstr.truncate(1);
+    }
+}
+
 fn extracted_comments(entry: &TranslationEntry) -> Vec<String> {
     entry.comments.iter().map(|c| format!("#. {c}")).collect()
 }
@@ -427,6 +441,10 @@ pub fn merge_entries(
             }
         } else if let Some(existing) = existing_entries.get(&key) {
             let mut merged = existing.clone();
+            // A string back in the source is active again: the `#~` block it
+            // was parsed from must not keep it obsolete.
+            merged.obsolete = false;
+            match_plural_shape(&mut merged, entry.msgid_plural.as_ref());
             merged.references = entry.references.clone();
             merged.flags.retain(|f| f != "fuzzy");
             // Comments are re-derived from source every run, so replace rather
@@ -863,6 +881,59 @@ msgstr "precious translation"
         let first = merge_entries(&[entry("Kept")], Some(EXISTING), "en", &opts(false));
         let second = merge_entries(&[entry("Kept")], Some(&first), "en", &opts(false));
         assert_eq!(second.matches(r#"#~ msgid "Gone""#).count(), 1, "{second}");
+    }
+
+    #[test]
+    fn test_obsolete_entry_is_revived_when_extracted_again() {
+        let existing = r#"msgid ""
+msgstr ""
+"Language: en\n"
+
+msgid "Kept"
+msgstr "translated kept"
+
+#~ msgid "Back"
+#~ msgstr "back again"
+
+#~ msgid "Liquidador"
+#~ msgid_plural "Liquidadores"
+#~ msgstr[0] "Liquidator"
+#~ msgstr[1] "Liquidators"
+"#;
+        let mut plural = entry("Liquidador");
+        plural.msgid_plural = Some("Liquidadores".to_string());
+        let extracted = [entry("Kept"), entry("Back"), plural];
+        let out = merge_entries(&extracted, Some(existing), "en", &opts(false));
+        assert!(!out.contains("#~"), "nothing should stay obsolete:\n{out}");
+        assert!(
+            out.contains("msgid \"Back\"\nmsgstr \"back again\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("msgid_plural \"Liquidadores\"\nmsgstr[0] \"Liquidator\"\nmsgstr[1] \"Liquidators\""),
+            "{out}"
+        );
+        // Stable: a second run changes nothing.
+        let again = merge_entries(&extracted, Some(&out), "en", &opts(false));
+        assert_eq!(out, again);
+    }
+
+    #[test]
+    fn test_singular_entry_turned_plural_takes_new_shape() {
+        let mut plural = entry("Kept");
+        plural.msgid_plural = Some("Kepts".to_string());
+        let out = merge_entries(&[plural], Some(EXISTING), "en", &opts(true));
+        assert!(
+            out.contains("msgid \"Kept\"\nmsgid_plural \"Kepts\"\nmsgstr[0] \"translated kept\"\nmsgstr[1] \"\""),
+            "{out}"
+        );
+        // And back to singular: the first translation is kept.
+        let out = merge_entries(&[entry("Kept")], Some(&out), "en", &opts(true));
+        assert!(
+            out.contains("msgid \"Kept\"\nmsgstr \"translated kept\""),
+            "{out}"
+        );
+        assert!(!out.contains("msgid_plural"), "{out}");
     }
 
     #[test]
